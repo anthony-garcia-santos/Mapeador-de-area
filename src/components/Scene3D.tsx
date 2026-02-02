@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, useImperativeHandle, forwardRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { applyDepthToGeometry, exportToOBJ } from "@/lib/modelGenerator";
 
 interface Scene3DProps {
     originalImage: string;
@@ -12,17 +13,34 @@ interface Scene3DProps {
     displacementScale: number; // User controlled slider (0.0 to 1.0)
 }
 
-export default function Scene3D({
+export interface Scene3DRef {
+    exportModel: () => string; // Returns OBJ string
+}
+
+const Scene3D = forwardRef<Scene3DRef, Scene3DProps>(({
     originalImage,
     depthMap,
     heatmap,
     showHeatmap,
     displacementScale
-}: Scene3DProps) {
+}, ref) => {
     const mountRef = useRef<HTMLDivElement>(null);
     const sceneRef = useRef<THREE.Scene | null>(null);
     const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
     const planeRef = useRef<THREE.Mesh | null>(null);
+
+    // Track if we need to update geometry
+    const [isGeometryDirty, setIsGeometryDirty] = useState(false);
+
+    // Expose Export Function
+    useImperativeHandle(ref, () => ({
+        exportModel: () => {
+            if (planeRef.current) {
+                return exportToOBJ(planeRef.current);
+            }
+            return "";
+        }
+    }));
 
     useEffect(() => {
         if (!mountRef.current) return;
@@ -33,11 +51,10 @@ export default function Scene3D({
 
         const scene = new THREE.Scene();
         sceneRef.current = scene;
-        // scene.background = new THREE.Color(0x050505); // Match app bg or transparent
 
         const camera = new THREE.PerspectiveCamera(75, width / height, 0.1, 1000);
-        camera.position.z = 2;
-        camera.position.y = 1;
+        camera.position.z = 2.5;
+        camera.position.y = 1.5;
         camera.lookAt(0, 0, 0);
 
         const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -49,21 +66,23 @@ export default function Scene3D({
         controls.enableDamping = true;
 
         // --- LIGHTS ---
-        const ambientLight = new THREE.AmbientLight(0xffffff, 1);
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
         scene.add(ambientLight);
 
-        const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
         dirLight.position.set(5, 5, 5);
         scene.add(dirLight);
 
         // --- OBJECT ---
-        // We create a temporary plane. The real one comes when textures load.
-        const geometry = new THREE.PlaneGeometry(3, 3, 256, 256); // High segments for displacement
-        // Material
+        // 256x256 segments = ~65k vertices
+        const geometry = new THREE.PlaneGeometry(3, 3, 256, 256);
+
+        // Material - Standard but NO displacementMap (we do it manually)
         const material = new THREE.MeshStandardMaterial({
             side: THREE.DoubleSide,
-            displacementScale: displacementScale,
             wireframe: false,
+            roughness: 0.5,
+            metalness: 0.1
         });
 
         const plane = new THREE.Mesh(geometry, material);
@@ -88,43 +107,48 @@ export default function Scene3D({
         };
     }, []);
 
-    // --- UPDATE TEXTURES WHEN PROPS CHANGE ---
+    // --- APPLY TEXTURES ---
     useEffect(() => {
         if (!planeRef.current) return;
-
         const loader = new THREE.TextureLoader();
-
-        // Load Displacment (Always needed)
-        loader.load(depthMap, (dispTex) => {
-            if (planeRef.current) {
-                const mat = planeRef.current.material as THREE.MeshStandardMaterial;
-                mat.displacementMap = dispTex;
-                mat.needsUpdate = true;
-            }
-        });
-
-        // Load Color Texture (Heatmap or Original)
         const textureUrl = showHeatmap ? heatmap : originalImage;
-        loader.load(textureUrl, (colorTex) => {
+
+        loader.load(textureUrl, (tex) => {
             if (planeRef.current) {
                 const mat = planeRef.current.material as THREE.MeshStandardMaterial;
-                mat.map = colorTex;
+                mat.map = tex;
                 mat.needsUpdate = true;
             }
         });
+    }, [heatmap, originalImage, showHeatmap]);
 
-    }, [depthMap, heatmap, originalImage, showHeatmap]);
-
-    // --- UPDATE SCALE ---
+    // --- APPLY GEOMETRY DISPLACEMENT (CPU) ---
+    // This runs when depthMap or displacementScale changes
     useEffect(() => {
-        if (planeRef.current) {
-            const mat = planeRef.current.material as THREE.MeshStandardMaterial;
-            mat.displacementScale = displacementScale;
-            // mat.needsUpdate = true; // Not usually needed for simple uniform change
-        }
-    }, [displacementScale]);
+        const updateGeometry = async () => {
+            if (!planeRef.current || !depthMap) return;
+
+            // We need to reset geometry to flat before applying new scale? 
+            // Actually applyDepthToGeometry sets Z absolute.
+            // But if we change scale, we re-run it.
+            const mesh = planeRef.current;
+            const geo = mesh.geometry as THREE.PlaneGeometry;
+
+            try {
+                // Apply CPU displacement
+                await applyDepthToGeometry(geo, depthMap, displacementScale, true);
+            } catch (e) {
+                console.error("Failed to apply geometry displacement:", e);
+            }
+        };
+
+        updateGeometry();
+    }, [depthMap, displacementScale]);
 
     return (
-        <div ref={mountRef} className="w-full h-full rounded-3xl overflow-hidden cursor-move touch-none" />
+        <div ref={mountRef} className="w-full h-full rounded-3xl overflow-hidden cursor-move touch-none bg-gradient-to-b from-gray-900 to-black" />
     );
-}
+});
+
+Scene3D.displayName = "Scene3D";
+export default Scene3D;
